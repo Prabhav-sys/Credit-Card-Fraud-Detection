@@ -1,267 +1,184 @@
-# 💳 Credit Card Fraud Detection
+# Credit Card Fraud Detection
 
-> **Problem:** Only **0.17%** of transactions in the dataset are fraudulent. Build a classifier that catches as many real frauds as possible while keeping false alerts within a realistic review budget - and prove it with the *right* metrics, not accuracy.
+Fraud detection on the ULB credit card dataset, where 492 of 284,807 transactions
+(0.173%) are fraudulent. The goal was to build a classifier that catches as many
+frauds as possible while keeping false alerts inside a realistic review budget, and
+to evaluate it with precision, recall and PR-AUC rather than accuracy.
 
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
-![scikit-learn](https://img.shields.io/badge/scikit--learn-1.4+-F7931E?logo=scikitlearn&logoColor=white)
-![Pandas](https://img.shields.io/badge/Pandas-2.x-150458?logo=pandas&logoColor=white)
-![NumPy](https://img.shields.io/badge/NumPy-1.26+-4D77CF?logo=numpy&logoColor=white)
-![Matplotlib](https://img.shields.io/badge/Matplotlib-3.x-11557C?logo=matplotlib&logoColor=white)
-![Seaborn](https://img.shields.io/badge/Seaborn-0.13+-4C72B0?logo=seaborn&logoColor=white)
-![License](https://img.shields.io/badge/license-MIT-green)
+Everything lives in one notebook: `credit_card_fraud_detection.ipynb`.
 
----
+## The data
 
-## 📌 Table of Contents
+[Credit Card Fraud Detection](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud),
+collected by the Machine Learning Group at ULB in 2013.
 
-- [Business Context](#-business-context)
-- [Dataset](#-dataset)
-- [Why Accuracy Is Wrong Here](#-why-accuracy-is-wrong-here)
-- [Approach](#-approach)
-- [Project Structure](#-project-structure)
-- [Roadmap / Progress](#-roadmap--progress)
-- [Results](#-results)
-- [How to Run](#-how-to-run)
-- [Key Learnings](#-key-learnings)
-- [References](#-references)
+- 284,807 transactions, 30 features, 2 days of traffic
+- 492 frauds (0.173%)
+- `V1` to `V28` are PCA components. The bank could not release the raw fields, so
+  these are the projections plus `Time` and `Amount`
+- No missing values. 1,081 duplicate rows, which I did not remove (see Notes)
 
----
+The CSV is about 150 MB, so it is not in this repository. Download it from Kaggle and
+put it wherever your environment can reach it.
 
-## 🎯 Business Context
+## Why not accuracy
 
-Payment processors review flagged transactions manually. Every **false alert** wastes an analyst's time; every **missed fraud** costs the bank money and the customer trust. This project frames fraud detection as a **cost-sensitive classification problem**:
+A model that predicts "legitimate" for every row scores 99.83% and catches nothing.
+I fit that model on purpose as a baseline and it returned exactly 0.00 recall on the
+test set, which is the whole argument for using PR-AUC here. ROC-AUC is also a weak
+signal at this level of imbalance, so most of the reporting below is on the
+precision-recall curve.
 
-| Decision | Real-world cost |
-|---|---|
-| Miss a fraud (False Negative) | Direct financial loss + chargeback + lost trust |
-| Flag a legit transaction (False Positive) | Analyst review time + customer friction |
-| Correctly catch a fraud (True Positive) | ✅ Goal |
+## Approach
 
-The model is therefore evaluated on **how many frauds it catches at a fixed alert budget** - not on raw accuracy.
+1. EDA: class distribution, transaction volume by hour, amount distributions, and the
+   correlation of each feature with `Class`.
+2. Split first, then preprocess. Stratified 80/20 split with `random_state=42`, then
+   `RobustScaler` fit on the training set only and applied to `Time` and `Amount`.
+3. Baselines: a most-frequent dummy classifier, then logistic regression.
+4. Imbalance handling: no handling, `class_weight="balanced"`, SMOTE, and random
+   undersampling, compared through 5-fold CV. All resampling sits inside
+   `imblearn.pipeline.Pipeline`, so synthetic rows are only ever created from the
+   training fold. Doing this before the split is the most common way these projects
+   leak test data.
+5. Model comparison: logistic regression, random forest, XGBoost and LightGBM, scoring
+   `average_precision` over 5 stratified folds.
+6. Tuning: `RandomizedSearchCV` on XGBoost, 15 candidates over 3 folds.
+7. Threshold and alert budget: rank the test set by predicted probability and ask how
+   many frauds land in the top N alerts.
 
----
+## Results
 
-## 📂 Dataset
+### Cross-validated PR-AUC on the training set
 
-| Property | Value |
-|---|---|
-| Source | [Kaggle - Credit Card Fraud Detection (ULB, 2013)](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud) |
-| Rows | 284,807 transactions |
-| Fraud cases | **492 (0.172%)** - extreme class imbalance |
-| Features | 30 columns: `Time`, `Amount`, `V1`-`V28` (PCA-anonymized for confidentiality) |
-| Target | `Class` - `0` = legit, `1` = fraud |
-| Size | ~150 MB CSV (**not committed to git** - see below) |
-
-**Getting the data:**
-1. Download from Kaggle (free account): https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud
-2. Place the CSV in `data/creditcard.csv` (this folder is git-ignored)
-3. Or in Colab: upload to Google Drive -> `pd.read_csv("/content/drive/MyDrive/datasets/creditcard.csv")`
-
-> ⚠️ The CSV is intentionally excluded from this repository (GitHub blocks files >100 MB). Follow the link above to reproduce.
-
----
-
-## ⚠️ Why Accuracy Is Wrong Here
-
-A model that predicts **"no fraud" for every transaction** scores **99.83% accuracy** - while catching **zero** frauds.
-
-```
-Accuracy of a lazy all-negative model: 284,315 / 284,807 = 99.83%
-Recall of the same model:                    0 / 492   =  0.00%   <- useless
-```
-
-That is why this project reports:
-
-| Metric | Why it matters here |
-|---|---|
-| **Precision** | Of the transactions we flag, how many were actually fraud? (alert quality) |
-| **Recall** | Of all real frauds, how many did we catch? (coverage) |
-| **F1** | Harmonic balance of the two |
-| **PR-AUC** | Primary metric - precision-recall curve area; **ROC-AUC is misleading under 0.17% imbalance** |
-| **Recall @ K alerts/day** | Business-facing metric: frauds caught within a fixed review budget |
-
----
-
-## 🛠️ Approach
-
-### Pipeline
-
-```
-Raw CSV
-  |
-  +- 1. EDA ------------------- class distribution, Time/Amount views,
-  |                              V1-V28 correlation heatmap, fraud vs legit
-  |
-  +- 2. Preprocessing --------- RobustScaler on Time & Amount
-  |                              Stratified train/test split (BEFORE any resampling!)
-  |
-  +- 3. Baseline -------------- Logistic Regression (untouched data)
-  |                              -> shows why accuracy fails
-  |
-  +- 4. Imbalance strategies -- compare, inside CV folds only:
-  |         +- class_weight="balanced"
-  |         +- SMOTE (imbalanced-learn)
-  |         +- Random undersampling
-  |
-  +- 5. Model comparison ------ LogisticRegression · RandomForest ·
-  |                              XGBoost · LightGBM
-  |                              + RandomizedSearchCV (stratified k-fold)
-  |
-  +- 6. Threshold tuning ------ move the decision threshold along the
-  |                              PR curve -> pick operating point that fits
-  |                              an alert budget (e.g. <=100 alerts/day)
-  |
-  +- 7. Final evaluation ------ untouched test set -> PR-AUC, confusion
-                                 matrix, recall@budget, calibration
-```
-
-### ⚠️ The two mistakes this project deliberately avoids
-
-1. **SMOTE before train/test split** -> data leakage (synthetic samples derived from test data). Resampling happens **only inside cross-validation folds** (via `imblearn.pipeline.Pipeline`).
-2. **Reporting accuracy** on a 0.17% positive class -> always pair it with the confusion matrix and PR metrics.
-
----
-
-## 📁 Project Structure
-
-```
-credit-card-fraud-detection/
-├── README.md                  <- you are here
-├── requirements.txt           <- pinned dependencies
-├── .gitignore                 <- excludes data/, models/, *.csv
-├── notebooks/
-│   ├── 01_eda.ipynb           <- Day 1: exploratory data analysis
-│   ├── 02_baseline.ipynb      <- Day 2: preprocessing + baseline model
-│   ├── 03_imbalance.ipynb     <- Day 3: SMOTE vs class weights vs undersampling
-│   ├── 04_models.ipynb        <- Day 4: model comparison + hyperparameter tuning
-│   └── 05_threshold_final.ipynb <- Day 5: threshold tuning + final report
-├── src/                       <- reusable functions (scoring, plots)
-│   └── utils.py
-├── models/                    <- saved best model (joblib) [git-ignored]
-├── data/                      <- creditcard.csv [git-ignored]
-└── docs/                      <- plots exported for the README
-```
-
----
-
-## 🗺️ Roadmap / Progress
-
-- [x] **0** - Repo setup, dataset downloaded, environment verified
-- [x] **1** - EDA: class imbalance plot, Time/Amount distributions, correlation heatmap
-- [x] **2** - Preprocessing + Logistic Regression baseline (demonstrate accuracy trap)
-- [x] **3** - Imbalance handling: SMOTE vs class weights vs undersampling
-- [x] **4** - RandomForest / XGBoost / LightGBM comparison + RandomizedSearchCV
-- [x] **5** - Threshold tuning to alert budget + final test-set report
-- [ ] **6** - Polish: exported plots, README results, requirements.txt
-
----
-
-## 📊 Results
-
-All numbers are from the held-out test set (56,962 transactions, 98 frauds),
-except the cross-validation table.
-
-### Model selection (5-fold cross-validated PR-AUC, training set)
-
-| Model | Mean PR-AUC | Std | Training time |
+| Model | Mean PR-AUC | Std | Fit time |
 |---|---|---|---|
-| Logistic Regression | 0.7607 | 0.0416 | 19 s |
-| Random Forest (100 trees, depth 12) | 0.8342 | 0.0286 | 874 s |
+| Logistic regression | 0.7607 | 0.0416 | 19 s |
+| Random forest, 100 trees, depth 12 | 0.8342 | 0.0286 | 874 s |
 | XGBoost | 0.8385 | 0.0149 | 47 s |
-| LightGBM (default settings) | 0.2655 | 0.1920 | 110 s |
-| **XGBoost + RandomizedSearchCV** | **0.8521** | - | - |
+| LightGBM, defaults | 0.2655 | 0.1920 | 110 s |
 
-LightGBM's default `min_child_samples=20` prevents it from isolating the small
-fraud clusters in this dataset; its fold scores were unstable as a result.
+XGBoost won on both score and cost. LightGBM with its default settings fell apart, and
+its fold scores swung widely; the default `min_child_samples=20` is too coarse to
+isolate the small fraud clusters in this data. I left that run in the table because the
+failure is more informative than hiding it.
 
-### Imbalance strategies (test set, logistic regression)
+### Imbalance handling, logistic regression on the test set
 
 | Strategy | PR-AUC | Precision | Recall |
 |---|---|---|---|
-| No handling | **0.7430** | **0.821** | 0.653 |
+| No handling | 0.7430 | 0.821 | 0.653 |
 | Class weights | 0.7205 | 0.061 | 0.918 |
 | SMOTE | 0.7292 | 0.057 | 0.918 |
 | Undersampling | 0.6944 | 0.039 | 0.918 |
 
-Resampling raised recall to 0.918 but collapsed precision to ~0.06: roughly
-1,400 false alerts to catch 90 of 98 frauds. Ranking quality never improved with
-resampling, so the imbalance was handled at the decision threshold instead.
+This is the part of the project I would point someone to. Resampling lifted recall to
+0.918 and destroyed precision along the way, roughly 1,400 false alerts to catch 90 of
+98 frauds. Ranking quality never improved, so nothing was gained. Better to leave the
+training distribution alone and move the decision threshold instead.
 
-### Final model (tuned XGBoost, test set)
+### Tuned XGBoost on the held-out test set
+
+56,962 transactions, 98 frauds. Best parameters: 232 trees, depth 6, learning rate
+0.203, subsample 0.748, colsample 0.646, `min_child_weight=2`,
+`scale_pos_weight=100`. Cross-validated PR-AUC came out at 0.8521.
 
 | Operating point | PR-AUC | Precision | Recall | Frauds caught |
 |---|---|---|---|---|
 | Threshold 0.5 | 0.8787 | 0.890 | 0.827 | 81 / 98 |
-| **Top 100 alerts (0.18% of traffic)** | **0.8787** | **0.830** | **0.847** | **83 / 98** |
-| Dummy (always "no fraud") | 0.002 | - | 0.000 | 0 / 98 |
+| Top 100 by score | 0.8787 | 0.830 | 0.847 | 83 / 98 |
+| Dummy classifier | 0.002 | - | 0.000 | 0 / 98 |
 
-At the selected operating point the model raises 100 alerts and catches 83 of 98
-frauds; 17 alerts are false positives. Beyond 200 alerts recall improves by only
-5 points while false alarms triple.
+Because `scale_pos_weight=100` inflates predicted probabilities, the raw score is not a
+probability you can threshold at 0.5 and hand to a review team. Ranking the queue is
+closer to how the work actually happens, so I picked the operating point by rank.
 
 ### Alert budget
 
-| Alerts reviewed | Frauds caught | Recall | Precision |
+| Alerts reviewed | Frauds caught | Precision | Recall |
 |---|---|---|---|
-| 50 | 50 / 98 | 0.510 | 1.000 |
-| 100 | 83 / 98 | 0.847 | 0.830 |
-| 200 | 88 / 98 | 0.898 | 0.440 |
-| 1000 | 91 / 98 | 0.929 | 0.091 |
+| 25 | 25 | 1.000 | 0.255 |
+| 50 | 50 | 1.000 | 0.510 |
+| 100 | 83 | 0.830 | 0.847 |
+| 200 | 88 | 0.440 | 0.898 |
+| 500 | 89 | 0.178 | 0.908 |
+| 1000 | 91 | 0.091 | 0.929 |
 
-## 🚀 How to Run
+The chosen point is the top 100 alerts, which is 0.18% of the test traffic: 83 of 98
+frauds caught, 17 false alerts. Going to 200 alerts buys 5 more frauds and more than
+triples the false positives, which is a bad trade for an analyst's time. Seven frauds
+never rank high enough to be reached at any budget I looked at.
 
-### Local
+## Running it
 
-```bash
-git clone https://github.com/Prabhav-sys/credit-card-fraud-detection.git
-cd credit-card-fraud-detection
+Budget a while for a full run: 874 seconds for the random forest's 5-fold CV alone,
+plus 45 fits in the tuning search, which is why the model comparison cell is the slow
+one.
 
-python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+**Colab** (how it was originally run). Upload `creditcard.csv` to your Drive, open the
+notebook with the link below, run the cells top to bottom. Cell 2 mounts Drive and
+cell 4 reads from `/content/drive/MyDrive/Dataset/creditcard.csv`; change that path if
+your file is elsewhere.
 
-pip install -r requirements.txt
+[Open in Colab](https://colab.research.google.com/github/Prabhav-sys/Credit-Card-Fraud-Detection/blob/main/credit_card_fraud_detection.ipynb)
 
-# put the Kaggle CSV in data/creditcard.csv first (see Dataset section)
-jupyter notebook notebooks/01_eda.ipynb
-```
+The notebook also runs `!pip install imbalanced-learn` and `!pip install lightgbm`
+mid-way. `requirements.txt` covers everything if you would rather install up front.
 
-### Google Colab
-
-1. Open [colab.research.google.com](https://colab.research.google.com)
-2. `File -> Save a copy in GitHub` -> select this repository (first time: authorize GitHub)
-3. Upload `creditcard.csv` to Drive, mount Drive, run cells top-to-bottom
-
-### Push updates (Colab -> GitHub)
+**Local.** Two cells to change: delete cell 2 (it imports `google.colab.drive` and will
+raise outside Colab), and point `pd.read_csv` at your local copy of the CSV, for example
 
 ```python
-# run in a Colab cell after saving your notebook
-!git clone https://github.com/Prabhav-sys/credit-card-fraud-detection.git
-%cd credit-card-fraud-detection
-!git add .
-!git commit -m "Day 1: EDA notebook"
-!git push https://<YOUR_GITHUB_TOKEN>@github.com/Prabhav-sys/credit-card-fraud-detection.git
+df = pd.read_csv("data/creditcard.csv")
 ```
-_(or simply use `File -> Save a copy in GitHub` - no token needed)_
 
----
+then
 
-## 💡 Key Learnings
+```bash
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+jupyter notebook credit_card_fraud_detection.ipynb
+```
 
-_This section grows as the project does - it is what interviewers actually read._
+## Repository contents
 
-- **Accuracy is a trap under extreme imbalance** - a 99.83%-accurate model can be worth nothing
-- **Order matters:** split first, resample later - otherwise SMOTE leaks test information
-- **The right metric is chosen by the business cost**, not by habit: PR-AUC for model selection, recall@budget for deployment
-- **Threshold != 0.5:** the decision cutoff is a business knob (analyst capacity), not a library default
+```
+.
+├── credit_card_fraud_detection.ipynb   the analysis, start to finish
+├── docs/
+│   ├── class_distribution.png
+│   └── correlation_heatmap.png
+├── requirements.txt
+└── README.md
+```
 
----
+## Notes and honest gaps
 
-## 📚 References
+- **Duplicates were not removed.** 1,081 rows are duplicated and I found them early but
+  never dropped them. With a random split some of those rows land in both train and
+  test, so the test score is probably a little optimistic. `drop_duplicates()` before
+  the split would be the correct fix and would cost a re-run of the final cells.
+- **No calibration.** The probabilities are uncalibrated by construction, which is why
+  the operating point is chosen by rank and not by threshold.
+- **No saved model.** The tuned XGBoost is not persisted, so the notebook is the only
+  artefact; there is no `models/` file and no inference script.
+- **One split, one seed.** All test numbers come from a single stratified split at
+  `random_state=42`. Repeated splits would give an error bar.
+- **The hour analysis is descriptive only.** Fraud transactions average hour 22.4
+  against 26.3 for legitimate ones, but that is a volume-weighted mean and not the same
+  as the fraud rate per hour. I would redo it as frauds divided by transactions in each
+  hour bucket before drawing a conclusion about when fraudsters operate.
+- `Hour` is derived from `Time` during EDA and ends up in the feature matrix as a 31st
+  column, which the preprocessing section does not mention.
+- A threshold sweep table at 0.05 steps is in the notebook and is not reproduced here;
+  it is mostly interesting for showing how flat the precision-recall trade-off is
+  between thresholds 0.35 and 0.65.
 
-- Dataset: Kaggle - [Credit Card Fraud Detection (ULB)](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud)
-- Original paper: Dal Pozzolo et al., *A Learned Benchmark for Unbalanced Classification* (2015)
-- `scikit-learn` docs - [Precision, Recall & F1](https://scikit-learn.org/stable/modules/model_evaluation.html)
-- `imbalanced-learn` docs - [SMOTE](https://imbalanced-learn.org/stable/references/generated/imblearn.over_sampling.SMOTE.html)
-- Course follow-along: freeCodeCamp *10-Hour Machine Learning Course*
+## References
 
----
+- Dataset: [Kaggle, Credit Card Fraud Detection (ULB)](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud)
+- Dal Pozzolo et al., *Learned lessons in credit card fraud detection from a practitioner perspective*, 2015
+- [scikit-learn: precision, recall and F-measures](https://scikit-learn.org/stable/modules/model_evaluation.html)
+- [imbalanced-learn: SMOTE](https://imbalanced-learn.org/stable/references/generated/imblearn.over_sampling.SMOTE.html)
+- Built alongside the freeCodeCamp 10-hour machine learning course
