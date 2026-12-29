@@ -146,38 +146,67 @@ credit-card-fraud-detection/
 
 ## 🗺️ Roadmap / Progress
 
-- [x] **Day 0** - Repo setup, dataset downloaded, environment verified
-- [ ] **Day 1** - EDA: class imbalance plot, Time/Amount distributions, correlation heatmap
-- [ ] **Day 2** - Preprocessing + Logistic Regression baseline (demonstrate accuracy trap)
-- [ ] **Day 3** - Imbalance handling: SMOTE vs class weights vs undersampling
-- [ ] **Day 4** - RandomForest / XGBoost / LightGBM comparison + RandomizedSearchCV
-- [ ] **Day 5** - Threshold tuning to alert budget + final test-set report
-- [ ] **Day 6** - Polish: Streamlit demo, exported plots, README results
+- [x] **0** - Repo setup, dataset downloaded, environment verified
+- [x] **1** - EDA: class imbalance plot, Time/Amount distributions, correlation heatmap
+- [x] **2** - Preprocessing + Logistic Regression baseline (demonstrate accuracy trap)
+- [x] **3** - Imbalance handling: SMOTE vs class weights vs undersampling
+- [x] **4** - RandomForest / XGBoost / LightGBM comparison + RandomizedSearchCV
+- [x] **5** - Threshold tuning to alert budget + final test-set report
+- [ ] **6** - Polish: exported plots, README results, requirements.txt
 
 ---
 
 ## 📊 Results
 
-> _To be filled as the project progresses - honest numbers only, updated after each notebook._
+All numbers are from the held-out test set (56,962 transactions, 98 frauds),
+except the cross-validation table.
 
-### Model comparison (test set, stratified split)
+### Model selection (5-fold cross-validated PR-AUC, training set)
 
-| Model | PR-AUC | Recall | Precision | F1 | Notes |
-|---|---|---|---|---|---|
-| Dummy (always "no fraud") | - | 0.000 | - | 0.000 | 99.83% accuracy, 0 frauds caught |
-| Logistic Regression (baseline) | TBD | TBD | TBD | TBD | |
-| + class weights | TBD | TBD | TBD | TBD | |
-| + SMOTE | TBD | TBD | TBD | TBD | |
-| RandomForest | TBD | TBD | TBD | TBD | |
-| **XGBoost (final)** | **TBD** | **TBD** | **TBD** | **TBD** | |
+| Model | Mean PR-AUC | Std | Training time |
+|---|---|---|---|
+| Logistic Regression | 0.7607 | 0.0416 | 19 s |
+| Random Forest (100 trees, depth 12) | 0.8342 | 0.0286 | 874 s |
+| XGBoost | 0.8385 | 0.0149 | 47 s |
+| LightGBM (default settings) | 0.2655 | 0.1920 | 110 s |
+| **XGBoost + RandomizedSearchCV** | **0.8521** | - | - |
 
-### Business-facing metric
+LightGBM's default `min_child_samples=20` prevents it from isolating the small
+fraud clusters in this dataset; its fold scores were unstable as a result.
 
-| Alert budget | Fraud caught | Recall @ budget |
-|---|---|---|
-| TBD transactions/day | TBD / 492 | TBD% |
+### Imbalance strategies (test set, logistic regression)
 
----
+| Strategy | PR-AUC | Precision | Recall |
+|---|---|---|---|
+| No handling | **0.7430** | **0.821** | 0.653 |
+| Class weights | 0.7205 | 0.061 | 0.918 |
+| SMOTE | 0.7292 | 0.057 | 0.918 |
+| Undersampling | 0.6944 | 0.039 | 0.918 |
+
+Resampling raised recall to 0.918 but collapsed precision to ~0.06: roughly
+1,400 false alerts to catch 90 of 98 frauds. Ranking quality never improved with
+resampling, so the imbalance was handled at the decision threshold instead.
+
+### Final model (tuned XGBoost, test set)
+
+| Operating point | PR-AUC | Precision | Recall | Frauds caught |
+|---|---|---|---|---|
+| Threshold 0.5 | 0.8787 | 0.890 | 0.827 | 81 / 98 |
+| **Top 100 alerts (0.18% of traffic)** | **0.8787** | **0.830** | **0.847** | **83 / 98** |
+| Dummy (always "no fraud") | 0.002 | - | 0.000 | 0 / 98 |
+
+At the selected operating point the model raises 100 alerts and catches 83 of 98
+frauds; 17 alerts are false positives. Beyond 200 alerts recall improves by only
+5 points while false alarms triple.
+
+### Alert budget
+
+| Alerts reviewed | Frauds caught | Recall | Precision |
+|---|---|---|---|
+| 50 | 50 / 98 | 0.510 | 1.000 |
+| 100 | 83 / 98 | 0.847 | 0.830 |
+| 200 | 88 / 98 | 0.898 | 0.440 |
+| 1000 | 91 / 98 | 0.929 | 0.091 |
 
 ## 🚀 How to Run
 
